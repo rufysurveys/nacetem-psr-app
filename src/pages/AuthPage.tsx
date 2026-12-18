@@ -68,6 +68,27 @@ export const AuthPage: React.FC = () => {
   // --- EMAIL VERIFICATION STATE ---
   const [isResending, setIsResending] = useState(false);
   const [verificationMessage, setVerificationMessage] = useState<string | null>(null);
+  const [verificationError, setVerificationError] = useState<string | null>(null);
+  const [duplicateAccountEmail, setDuplicateAccountEmail] = useState<string | null>(null);
+
+  const getAuthRedirectUrl = (mode?: 'recovery') => {
+    if (mode === 'recovery') return `${window.location.origin}#type=recovery`;
+    const invitedGame = new URLSearchParams(window.location.search).get('match');
+    return invitedGame ? tournamentLink(invitedGame) : window.location.origin;
+  };
+
+  const formatEmailDispatchError = (rawMessage: string, context: 'signup' | 'resend' | 'reset'): string => {
+    const lower = rawMessage.toLowerCase();
+    if (lower.includes('rate limit') || lower.includes('security purposes') || lower.includes('too many')) {
+      return context === 'signup'
+        ? 'Email dispatch rate limit reached by Supabase Auth (default mailer allows only 2 emails/hour). Configure Custom SMTP in Supabase Dashboard (Authentication -> SMTP Settings) for reliable email delivery, or disable "Confirm email" under Authentication -> Providers -> Email for instant registration.'
+        : 'Email dispatch rate limit reached. Please wait 60 seconds before retrying, or configure Custom SMTP in Supabase Dashboard (Authentication -> SMTP Settings).';
+    }
+    if (lower.includes('sending confirmation email') || lower.includes('sending recovery email') || lower.includes('smtp') || lower.includes('unexpected_failure')) {
+      return 'Supabase could not send the verification email because Custom SMTP is not configured (or rejected the recipient). Configure Custom SMTP in Supabase Dashboard (Authentication -> SMTP Settings) or disable "Confirm email" under Authentication -> Providers -> Email.';
+    }
+    return rawMessage;
+  };
 
   const handleMinistryChange = (ministryName: string) => {
     setSelectedMinistry(ministryName);
@@ -99,12 +120,21 @@ export const AuthPage: React.FC = () => {
     const processRecoverySession = async () => {
       const hash = window.location.hash;
       const search = window.location.search;
+      const hashParams = new URLSearchParams(hash.startsWith('#') ? hash.substring(1) : hash);
+      const searchParams = new URLSearchParams(search);
+
+      const urlErrorDesc = hashParams.get('error_description') || searchParams.get('error_description');
+      const urlError = hashParams.get('error') || searchParams.get('error');
+      if (urlErrorDesc || urlError) {
+        setAuthTab('signin');
+        setSignInError(urlErrorDesc ? urlErrorDesc.replace(/\+/g, ' ') : 'Email verification link is invalid or has expired. Please sign in or request a new link.');
+        return;
+      }
 
       if (hash.includes('type=recovery') || search.includes('type=recovery') || hash.includes('access_token')) {
-        const hashParams = new URLSearchParams(hash.startsWith('#') ? hash.substring(1) : hash);
         const accessToken = hashParams.get('access_token');
         const refreshToken = hashParams.get('refresh_token');
-        const type = hashParams.get('type') || new URLSearchParams(search).get('type');
+        const type = hashParams.get('type') || searchParams.get('type');
 
         if (accessToken && refreshToken) {
           try {
@@ -166,19 +196,15 @@ export const AuthPage: React.FC = () => {
     setIsSubmitting(true);
 
     try {
-      const redirectUrl = `${window.location.origin}#type=recovery`;
-      const { error } = await supabase.auth.resetPasswordForEmail(resetEmail, {
+      const redirectUrl = getAuthRedirectUrl('recovery');
+      const { error } = await supabase.auth.resetPasswordForEmail(resetEmail.trim().toLowerCase(), {
         redirectTo: redirectUrl
       });
 
       if (error) {
-        if (error.message.toLowerCase().includes('rate limit')) {
-          setResetError('Email dispatch rate limit reached (too many reset emails sent recently). Please wait 60 seconds before trying again, or change your password directly in the Supabase Dashboard SQL Editor.');
-        } else {
-          setResetError(error.message);
-        }
+        setResetError(formatEmailDispatchError(error.message, 'reset'));
       } else {
-        setResetMessage(`Password reset instructions have been dispatched to ${resetEmail}. Please check your email inbox.`);
+        setResetMessage(`Password reset instructions have been dispatched to ${resetEmail.trim().toLowerCase()}. Please check your email inbox.`);
       }
     } catch (err: any) {
       setResetError(err.message || 'Failed to dispatch password reset link.');
@@ -262,17 +288,27 @@ export const AuthPage: React.FC = () => {
   const handleSignUpSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSignUpError(null);
-    if (!name || !email || !password) {
+    setDuplicateAccountEmail(null);
+    setVerificationError(null);
+    setVerificationMessage(null);
+
+    const trimmedName = name.trim();
+    const normalizedEmail = email.trim().toLowerCase();
+
+    if (!trimmedName || !normalizedEmail || !password) {
       setSignUpError('Please complete all required fields.');
+      return;
+    }
+
+    if (password.length < 6) {
+      setSignUpError('Password must be at least 6 characters long.');
       return;
     }
 
     setIsSubmitting(true);
 
     try {
-      const invitedGame = new URLSearchParams(window.location.search).get('match');
-      const redirectUrl = invitedGame ? tournamentLink(invitedGame) : window.location.origin;
-
+      const redirectUrl = getAuthRedirectUrl();
       const finalCadre = (customCadreInput.trim() || selectedCadre || 'Officer').trim();
 
       // 1. Determine initial avatar URL (compress file if custom photo chosen)
@@ -283,29 +319,30 @@ export const AuthPage: React.FC = () => {
         } catch (e) {}
       }
 
-      // 2. Supabase Auth Sign Up (Triggers real confirmation email dispatch with avatar_url in user_metadata)
+      // Keep auth user_metadata compact so signUp never fails due to large base64 payloads
+      const metadataAvatarUrl = initialAvatarUrl.startsWith('data:image/')
+        ? CURATED_AVATARS[0].url
+        : initialAvatarUrl;
+
+      // 2. Supabase Auth Sign Up (Triggers real confirmation email dispatch)
       const { data, error } = await supabase.auth.signUp({
-        email,
+        email: normalizedEmail,
         password,
         options: {
           emailRedirectTo: redirectUrl,
           data: {
-            full_name: name,
+            full_name: trimmedName,
             ministry: selectedMinistry,
             agency: selectedAgency,
             department: department || 'Administration',
             cadre: finalCadre,
-            avatar_url: initialAvatarUrl
+            avatar_url: metadataAvatarUrl
           }
         }
       });
 
       if (error) {
-        if (error.message.toLowerCase().includes('rate limit')) {
-          setSignUpError('Email dispatch rate limit reached by Supabase Auth. To allow instant registration without email delays, turn off "Confirm email" in Supabase Dashboard (Authentication -> Providers -> Email).');
-        } else {
-          setSignUpError(error.message);
-        }
+        setSignUpError(formatEmailDispatchError(error.message, 'signup'));
         setIsSubmitting(false);
         return;
       }
@@ -317,63 +354,78 @@ export const AuthPage: React.FC = () => {
         return;
       }
 
-      // 3. Upload Custom Profile Photo to Supabase Storage if file selected & session active
+      // Supabase returns identities = [] without sending an email when the email already exists
+      if (Array.isArray(user.identities) && user.identities.length === 0) {
+        setEmail(normalizedEmail);
+        setDuplicateAccountEmail(normalizedEmail);
+        setSignUpError(
+          `An account for ${normalizedEmail} is already registered. No new signup email is sent for existing accounts. If you have not confirmed your email yet, use "Resend Verification Email" below, or Sign In.`
+        );
+        setIsSubmitting(false);
+        return;
+      }
+
+      setEmail(normalizedEmail);
+
+      // Preserve custom photo locally so App.tsx can upload it to Storage as soon as session activates
+      try {
+        localStorage.setItem(`user_avatar_${user.id}`, initialAvatarUrl);
+        if (initialAvatarUrl.startsWith('data:image/')) {
+          localStorage.setItem(`pending_avatar_${normalizedEmail}`, initialAvatarUrl);
+        }
+      } catch (e) {}
+
+      // 3. Upload Custom Profile Photo & save profile immediately only when an active session is present
       let finalAvatarUrl = initialAvatarUrl;
-      if (customPhotoFile) {
+      if (data.session && customPhotoFile) {
         try {
           const uploadedUrl = await cloudDatabaseService.uploadProfilePhoto(user.id, customPhotoFile);
           if (uploadedUrl) {
             finalAvatarUrl = uploadedUrl;
+            localStorage.setItem(`user_avatar_${user.id}`, finalAvatarUrl);
+            localStorage.removeItem(`pending_avatar_${normalizedEmail}`);
           }
         } catch (uploadError) {
           console.info('Profile photo stored as compressed thumbnail during signup:', uploadError);
         }
       }
 
-      // Cache avatar locally immediately for initial session
-      try {
-        localStorage.setItem(`user_avatar_${user.id}`, finalAvatarUrl);
-      } catch (e) {}
-
-      // 4. Save Profile record in public.profiles table if permitted
-      const fullOrgName = selectedAgency && selectedAgency !== `${selectedMinistry} Headquarters` 
-        ? selectedAgency 
+      const fullOrgName = selectedAgency && selectedAgency !== `${selectedMinistry} Headquarters`
+        ? selectedAgency
         : selectedMinistry;
 
-      try {
-        await cloudDatabaseService.upsertProfile({
-          user_id: user.id,
-          full_name: name,
-          email,
-          ministry: selectedMinistry,
-          agency: fullOrgName,
-          department: department || 'Administration',
-          cadre: finalCadre,
-          avatar_url: finalAvatarUrl
-        });
-      } catch (profileError) {
-        console.info('Profile will be synchronized upon email confirmation:', profileError);
-      }
-
-      // Update auth metadata with final avatar URL only if an active session is present
-      if (data.session && finalAvatarUrl !== initialAvatarUrl) {
-        try {
-          await supabase.auth.updateUser({
-            data: { avatar_url: finalAvatarUrl }
-          });
-        } catch (updateErr) {
-          console.info('Auth metadata update notice:', updateErr);
-        }
-      }
-
-      // If Supabase auto-confirmed or session is present, log in immediately
       if (data.session) {
+        try {
+          await cloudDatabaseService.upsertProfile({
+            user_id: user.id,
+            full_name: trimmedName,
+            email: normalizedEmail,
+            ministry: selectedMinistry,
+            agency: fullOrgName,
+            department: department || 'Administration',
+            cadre: finalCadre,
+            avatar_url: finalAvatarUrl
+          });
+        } catch (profileError) {
+          console.info('Profile will be synchronized upon email confirmation:', profileError);
+        }
+
+        if (finalAvatarUrl !== metadataAvatarUrl) {
+          try {
+            await supabase.auth.updateUser({
+              data: { avatar_url: finalAvatarUrl }
+            });
+          } catch (updateErr) {
+            console.info('Auth metadata update notice:', updateErr);
+          }
+        }
+
         setCompetitionMode('inter_team');
-        loginWithDomain(email, name, fullOrgName, finalCadre, department || 'Administration', finalAvatarUrl, user.id);
+        loginWithDomain(normalizedEmail, trimmedName, fullOrgName, finalCadre, department || 'Administration', finalAvatarUrl, user.id);
         return;
       }
 
-      // Advance to Real Verification Pending Screen
+      // Advance to Verification Pending Screen
       setRegStep('verification_pending');
     } catch (err: any) {
       setSignUpError(err.message || 'Registration failed. Please try again.');
@@ -383,22 +435,28 @@ export const AuthPage: React.FC = () => {
   };
 
   // REAL SUPABASE RESEND VERIFICATION EMAIL
-  const handleResendLink = async () => {
+  const handleResendLink = async (overrideEmail?: string) => {
+    const targetEmail = (overrideEmail || email).trim().toLowerCase();
+    if (!targetEmail) return;
     setIsResending(true);
     setVerificationMessage(null);
+    setVerificationError(null);
     try {
       const { error } = await supabase.auth.resend({
         type: 'signup',
-        email
+        email: targetEmail,
+        options: {
+          emailRedirectTo: getAuthRedirectUrl()
+        }
       });
 
       if (error) {
-        setVerificationMessage(`Notice: ${error.message}`);
+        setVerificationError(formatEmailDispatchError(error.message, 'resend'));
       } else {
-        setVerificationMessage(`Verification link successfully dispatched to ${email}!`);
+        setVerificationMessage(`Verification link dispatched to ${targetEmail}. Please check both your Inbox and Spam/Junk folder.`);
       }
-    } catch (e) {
-      setVerificationMessage('Failed to resend email. Please try again.');
+    } catch (e: any) {
+      setVerificationError(e?.message || 'Failed to resend email. Please try again.');
     } finally {
       setIsResending(false);
     }
@@ -418,8 +476,9 @@ export const AuthPage: React.FC = () => {
 
     try {
       // 1. Authenticate with Supabase Auth
+      const normalizedSignInEmail = signInEmail.trim().toLowerCase();
       const { data, error } = await supabase.auth.signInWithPassword({
-        email: signInEmail,
+        email: normalizedSignInEmail,
         password: signInPassword
       });
 
@@ -588,9 +647,37 @@ export const AuthPage: React.FC = () => {
                   </div>
 
                   {signUpError && (
-                    <div className="bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold p-3 rounded-xl flex items-center gap-2">
-                      <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
-                      <span>{signUpError}</span>
+                    <div className="bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold p-3 rounded-xl space-y-2">
+                      <div className="flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0 text-rose-600 mt-0.5" />
+                        <span>{signUpError}</span>
+                      </div>
+                      {duplicateAccountEmail && (
+                        <div className="flex flex-wrap gap-2 pl-6 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRegStep('verification_pending');
+                              void handleResendLink(duplicateAccountEmail);
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold transition-colors"
+                          >
+                            Resend Verification Email
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAuthTab('signin');
+                              setSignInEmail(duplicateAccountEmail);
+                              setSignUpError(null);
+                              setDuplicateAccountEmail(null);
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 text-[11px] font-bold transition-colors"
+                          >
+                            Go to Sign In
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -837,9 +924,16 @@ export const AuthPage: React.FC = () => {
                     </div>
                   </div>
 
+                  {verificationError && (
+                    <div className="bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold p-3 rounded-xl text-left flex items-start gap-2 max-w-md mx-auto">
+                      <AlertCircle className="w-4 h-4 shrink-0 text-rose-600 mt-0.5" />
+                      <span>{verificationError}</span>
+                    </div>
+                  )}
+
                   {verificationMessage && (
-                    <div className="bg-emerald-50 border border-emerald-300 text-emerald-800 text-xs font-bold p-3 rounded-xl text-center flex items-center justify-center gap-1.5">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                    <div className="bg-emerald-50 border border-emerald-300 text-emerald-800 text-xs font-bold p-3 rounded-xl text-center flex items-center justify-center gap-1.5 max-w-md mx-auto">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                       <span>{verificationMessage}</span>
                     </div>
                   )}
@@ -868,7 +962,7 @@ export const AuthPage: React.FC = () => {
                       <span className="text-slate-500">Didn't receive verification email?</span>
                       <button
                         type="button"
-                        onClick={handleResendLink}
+                        onClick={() => void handleResendLink()}
                         disabled={isResending}
                         className="text-emerald-700 hover:text-emerald-800 font-bold flex items-center gap-1 transition-all disabled:opacity-50"
                       >

@@ -66,7 +66,21 @@ export const App: React.FC = () => {
         const mda = profile?.agency || profile?.ministry || meta.agency || meta.ministry || 'Federal Civil Service';
         const cadre = profile?.cadre || meta.cadre || 'Senior Executive Officer (GL 10)';
         const dept = profile?.department || meta.department || 'Administration';
-        let avatar = profile?.avatar_url || meta.avatar_url || 'https://images.unsplash.com/photo-1573496359142-b8d87734a5a2?auto=format&fit=crop&q=80&w=200';
+        let pendingLocalAvatar: string | null = null;
+        try {
+          pendingLocalAvatar =
+            localStorage.getItem(`pending_avatar_${email.toLowerCase()}`) ||
+            localStorage.getItem(`user_avatar_${u.id}`);
+        } catch {
+          pendingLocalAvatar = null;
+        }
+        let avatar =
+          (pendingLocalAvatar?.startsWith('data:image/') && !profile?.avatar_url?.includes('profile-photos')
+            ? pendingLocalAvatar
+            : null) ||
+          profile?.avatar_url ||
+          meta.avatar_url ||
+          'https://images.unsplash.com/photo-1573496359142-b8d87734a5a2?auto=format&fit=crop&q=80&w=200';
 
         if (avatar.startsWith('data:image/')) {
           const storedAvatar = await cloudDatabaseService.persistProfilePhoto(u.id, avatar);
@@ -83,6 +97,12 @@ export const App: React.FC = () => {
             });
             await supabase.auth.updateUser({ data: { avatar_url: storedAvatar } });
             avatar = storedAvatar;
+            try {
+              localStorage.setItem(`user_avatar_${u.id}`, storedAvatar);
+              localStorage.removeItem(`pending_avatar_${email.toLowerCase()}`);
+            } catch {
+              // Ignore storage cleanup errors
+            }
           }
         }
 
